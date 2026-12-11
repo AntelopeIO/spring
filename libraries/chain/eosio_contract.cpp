@@ -159,9 +159,11 @@ void apply_eosio_setcode(apply_context& context) {
                   "contract is already running this version of code" );
       old_size  = (int64_t)old_code_entry.code.size() * config::setcode_ram_bytes_multiplier;
       if( old_code_entry.code_ref_count == 1 ) {
+         // Read before the remove: it frees a row created in this undo session, or any row when there is none.
+         const block_num_type first_block_used = old_code_entry.first_block_used;
          db.remove(old_code_entry);
          context.control.code_block_num_last_used(account.code_hash, account.vm_type, account.vm_version,
-                                                  old_code_entry.first_block_used, context.control.head().block_num() + 1);
+                                                  first_block_used, context.control.head().block_num() + 1);
       } else {
          db.modify(old_code_entry, [](code_object& o) {
             --o.code_ref_count;
