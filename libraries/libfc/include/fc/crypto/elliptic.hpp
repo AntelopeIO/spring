@@ -91,8 +91,6 @@ namespace fc {
            static private_key generate();
            static private_key regenerate( const fc::sha256& secret );
 
-           private_key child( const fc::sha256& offset )const;
-
            /**
             *  This method of generation enables creating a new private key in a deterministic manner relative to
             *  an initial seed.   A public_key created from the seed can be multiplied by the offset to calculate
