@@ -2,6 +2,7 @@
 #include <utility>
 
 #include <eosio/chain/abi_serializer.hpp>
+#include <eosio/chain/code_object.hpp>
 #include <eosio/chain/exceptions.hpp>
 #include <eosio/chain/global_property_object.hpp>
 #include <eosio/chain/resource_limits.hpp>
@@ -2480,6 +2481,65 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( weighted_net_usage_tests, T, validating_testers )
    mgr.set_account_limits(acc2, -1, 100000000, -1, false); // set a big weight for other account
    BOOST_REQUIRE_EQUAL(false, check(128));
 
+} FC_LOG_AND_RETHROW()
+
+// Replacing an account's only copy of a code removes its row. The instantiation cache drops the code at once when
+// it was first used in the replacing block, and otherwise once that block is irreversible.
+BOOST_AUTO_TEST_CASE_TEMPLATE( setcode_replacement_evicts_cached_code, T, validating_testers ) try {
+   T chain;
+   const account_name account = "replaceable"_n;
+   chain.create_account(account);
+   chain.produce_block();
+
+   const std::vector<uint8_t> replaced_wasm    = test_contracts::payloadless_wasm();
+   const std::vector<uint8_t> replacement_wasm = test_contracts::noop_wasm();
+   const digest_type replaced_hash =
+      fc::sha256::hash(reinterpret_cast<const char*>(replaced_wasm.data()), replaced_wasm.size());
+   const digest_type replacement_hash =
+      fc::sha256::hash(reinterpret_cast<const char*>(replacement_wasm.data()), replacement_wasm.size());
+
+   const std::vector<permission_level> auth{{account, config::active_name}};
+   auto set_code_action = [&](const std::vector<uint8_t>& wasm) {
+      return action(auth, setcode{.account   = account,
+                                  .vmtype    = 0,
+                                  .vmversion = 0,
+                                  .code      = bytes(wasm.begin(), wasm.end())});
+   };
+   const action run_replaced(auth, account, "doit"_n, bytes{});
+   auto push = [&](std::vector<action> actions) {
+      signed_transaction trx;
+      trx.actions = std::move(actions);
+      chain.set_transaction_headers(trx);
+      trx.sign(chain.get_private_key(account, "active"), chain.get_chain_id());
+      chain.push_transaction(trx);
+   };
+   auto has_code_row = [&](const digest_type& hash) {
+      return chain.control->db().template find<code_object, by_code_hash>(
+                boost::make_tuple(hash, uint8_t{0}, uint8_t{0})) != nullptr;
+   };
+   auto is_cached = [&](const digest_type& hash) {
+      return chain.control->get_wasm_interface().is_code_cached(hash, 0, 0);
+   };
+
+   // Set, run and replace in one transaction: the replaced row is created and removed in its undo session.
+   push({set_code_action(replaced_wasm), run_replaced, set_code_action(replacement_wasm)});
+   BOOST_TEST(!has_code_row(replaced_hash));
+   BOOST_TEST(has_code_row(replacement_hash));
+   BOOST_TEST(!is_cached(replaced_hash));
+   chain.produce_block();
+
+   // Set in one block, then run and replace in the next.
+   push({set_code_action(replaced_wasm)});
+   chain.produce_block();
+   const uint32_t replacing_block = chain.control->head().block_num() + 1;
+   push({run_replaced, set_code_action(replacement_wasm)});
+   BOOST_TEST(!has_code_row(replaced_hash));
+   BOOST_TEST(is_cached(replaced_hash));
+   for (uint32_t i = 0; i < 10 && chain.last_irreversible_block_num() < replacing_block; ++i) {
+      chain.produce_block();
+   }
+   BOOST_REQUIRE_GE(chain.last_irreversible_block_num(), replacing_block);
+   BOOST_TEST(!is_cached(replaced_hash));
 } FC_LOG_AND_RETHROW()
 
 BOOST_AUTO_TEST_SUITE_END()
