@@ -2536,6 +2536,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( setcode_replacement_evicts_cached_code, T, valida
    BOOST_TEST(!has_code_row(replaced_hash));
    BOOST_TEST(is_cached(replaced_hash));
    for (uint32_t i = 0; i < 10 && chain.last_irreversible_block_num() < replacing_block; ++i) {
+      BOOST_TEST(is_cached(replaced_hash));
       chain.produce_block();
    }
    BOOST_REQUIRE_GE(chain.last_irreversible_block_num(), replacing_block);
