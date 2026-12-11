@@ -226,11 +226,13 @@ namespace eosio::chain {
       if(pos == pos2)
          return {};
 
-      fc::unsigned_int sz = 0;
+      uint64_t sz = 0;
       while(pos < pos2) {
          if( ! (type[pos] >= '0' && type[pos] <= '9') )
             return {};
          sz = 10 * sz +  (type[pos] - '0');
+         if( sz > std::numeric_limits<fc::unsigned_int::base_uint>::max() )
+            return {};
          ++pos;
       }
       return  std::optional<fc::unsigned_int>{sz};
@@ -521,7 +523,7 @@ namespace eosio::chain {
          ctx.hint_array_type_if_in_array();
          const vector<fc::variant>& vars = var.get_array();
          EOS_ASSERT( vars.size() == sz, pack_exception,
-                     "Incorrect number of values provided (${a}) for fixed-size (${b}) array type", ("a", sz)("b", vars.size()));
+                     "Incorrect number of values provided (${a}) for fixed-size (${b}) array type", ("a", vars.size())("b", sz));
          pack_array(vars);
       } else if( auto btype = built_in_types.find(fundamental_type(rtype)); btype != built_in_types.end() ) {
          btype->second.second(var, ds, is_array(rtype), is_optional(rtype), ctx.get_yield_function());
