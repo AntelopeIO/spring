@@ -610,6 +610,57 @@ BOOST_AUTO_TEST_CASE(std_array_types_short)
    BOOST_CHECK_EXCEPTION( verify_byte_round_trip_conversion(abi_serializer{std::move(abi), yield_fn()}, "test", var),
                           pack_exception, is_assert_exception );
 
+   BOOST_CHECK_EXCEPTION( abis.variant_to_binary("test", var, yield_fn()), pack_exception,
+                          eosio::testing::fc_exception_message_is("Incorrect number of values provided (4) for fixed-size (5) array type") );
+
+} FC_LOG_AND_RETHROW() }
+
+BOOST_AUTO_TEST_CASE(std_array_malformed_sizes)
+{ try {
+
+   auto make_abi = [](const std::string& field_type) {
+      abi_def abi;
+      abi.version = "eosio::abi/1.0";
+      abi.structs.push_back(struct_def{"test", "", {field_def{"a", field_type}}});
+      return abi;
+   };
+   auto log_exception = [](const auto& e) -> bool {
+      wlog(e.to_string()); return true;
+   };
+
+   for (const char* type : {"uint8[0]", "uint8[1]", "uint8[4294967295]"}) {
+      BOOST_TEST_CONTEXT(type) {
+         abi_serializer abis;
+         BOOST_CHECK_NO_THROW( abis.set_abi(eosio_contract_abi(make_abi(type)), yield_fn()) );
+      }
+   }
+
+   for (const char* type : {"uint8[4294967296]", "uint8[4294967301]", "uint8[18446744073709551616]",
+                            "uint8[99999999999999999999999999]", "uint8[-1]", "uint8[+1]", "uint8[ 1]", "uint8[1 ]",
+                            "uint8[1a]", "uint8[0x10]", "uint8[1][", "uint8[[1]", "uint8[1]]", "uint8[1]?"}) {
+      BOOST_TEST_CONTEXT(type) {
+         abi_serializer abis;
+         BOOST_CHECK_EXCEPTION( abis.set_abi(eosio_contract_abi(make_abi(type)), yield_fn()), invalid_type_inside_abi,
+                                log_exception );
+      }
+   }
+
+   {
+      auto abi = make_abi("uint8[0]");
+      abi.structs[0].fields.push_back(field_def{"b", "uint8"});
+      abi_serializer abis(eosio_contract_abi(abi), yield_fn());
+      auto var = fc::json::from_string(R"({"a":[],"b":5})");
+      auto bin = abis.variant_to_binary("test", var, yield_fn());
+      BOOST_TEST(bin == bytes{5});
+      BOOST_TEST(fc::json::to_string(abis.binary_to_variant("test", bin, yield_fn()), fc::time_point::maximum()) == R"({"a":[],"b":5})");
+   }
+
+   {
+      abi_serializer abis(eosio_contract_abi(make_abi("uint8[3]")), yield_fn());
+      bytes short_bin{1, 2};
+      BOOST_CHECK_THROW( abis.binary_to_variant("test", short_bin, yield_fn()), unpack_exception );
+   }
+
 } FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_CASE(optional_std_array)
