@@ -231,8 +231,8 @@ namespace eosio::chain {
          if( ! (type[pos] >= '0' && type[pos] <= '9') )
             return {};
          sz = 10 * sz +  (type[pos] - '0');
-         if( sz > std::numeric_limits<fc::unsigned_int::base_uint>::max() )
-            return {};
+         EOS_ASSERT( sz <= std::numeric_limits<fc::unsigned_int::base_uint>::max(), invalid_type_inside_abi,
+                     "Size of fixed-size array type ${type} does not fit in 32 bits", ("type",impl::limit_size(type)) );
          ++pos;
       }
       return  std::optional<fc::unsigned_int>{sz};

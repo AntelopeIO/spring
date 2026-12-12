@@ -646,6 +646,19 @@ BOOST_AUTO_TEST_CASE(std_array_malformed_sizes)
    }
 
    {
+      auto abi = make_abi("uint8[4294967297]");
+      abi.types.push_back(type_def{"uint8[4294967297]", "uint16"});
+      abi_serializer abis;
+      BOOST_CHECK_EXCEPTION( abis.set_abi(eosio_contract_abi(abi), yield_fn()), invalid_type_inside_abi, log_exception );
+   }
+
+   {
+      abi_serializer abis;
+      BOOST_CHECK_EXCEPTION( abis.variant_to_binary("uint8[4294967297]", fc::variant("aabb"), yield_fn()),
+                             invalid_type_inside_abi, log_exception );
+   }
+
+   {
       auto abi = make_abi("uint8[0]");
       abi.structs[0].fields.push_back(field_def{"b", "uint8"});
       abi_serializer abis(eosio_contract_abi(abi), yield_fn());
