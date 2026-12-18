@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <string_view>
 
 #include <pthread.h>
 #include <sys/mman.h>
@@ -615,9 +616,15 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( max_stack, T, wasm_config_testers ) {
 // off it. glibc's fortified longjmp refuses that jump when it goes down to another stack, which is the layout a
 // read-only thread can end up with.
 BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_testers ) {
-   enum class push_result { accepted, assert_failed, execution_error, deadline_exceeded };
-   // Long enough for the transaction to start, far shorter than the spin it interrupts.
-   constexpr auto spin_deadline = fc::milliseconds(50);
+   enum class push_result { accepted, assert_failed, execution_error };
+   // The spinning transaction's own CPU limit, far shorter than the spin it interrupts.
+   constexpr uint8_t spin_max_cpu_usage_ms = 50;
+   // A block deadline far longer than that limit: if the limit were not enforced, the test would fail, not hang.
+   constexpr auto spin_block_deadline = fc::seconds(10);
+   // Printed just before the loop, so a trace that holds it shows the action reached the loop.
+   constexpr std::string_view spin_marker = "spinning";
+   // Where the contract keeps spin_marker, null-terminated, in its memory.
+   constexpr int spin_marker_offset = 16;
 
    std::string code;
    {
@@ -626,7 +633,9 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
       ss << "(module "
          << " (import \"env\" \"eosio_assert\" (func $assert (param i32 i32)))"
          << " (import \"env\" \"eosio_exit\" (func $exit (param i32)))"
+         << " (import \"env\" \"prints\" (func $prints (param i32)))"
          << " (memory 1)"
+         << " (data (i32.const " << spin_marker_offset << ") \"" << spin_marker << "\\00\")"
          << " (func (export \"apply\") (param i64 i64 i64)"
          << "   (if (i64.eq (get_local 2) (i64.const " << name_const("assert"_n) << "))"
          << "     (then (call $assert (i32.const 0) (i32.const 0))))"
@@ -638,7 +647,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
          << "   (if (i64.eq (get_local 2) (i64.const " << name_const("fault"_n) << "))"
          << "     (then (drop (i32.load (i32.const -1)))))"
          << "   (if (i64.eq (get_local 2) (i64.const " << name_const("spin"_n) << "))"
-         << "     (then (loop (br 0)))))";
+         << "     (then (call $prints (i32.const " << spin_marker_offset << ")) (loop (br 0)))))";
       // Never called. A frame this large is what moves eos-vm-jit off the caller's stack at this call depth.
       ss << " (func ";
       for(int i = 0; i < 1000; ++i)
@@ -653,8 +662,9 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
    push_result      exit_result   = push_result::assert_failed;
    push_result      trap_result   = push_result::accepted;
    push_result      fault_result  = push_result::accepted;
-   push_result      spin_result   = push_result::accepted;
-   bool             mapped_above  = false;
+   bool             spin_cpu_exceeded = false;
+   bool             spin_reached_loop = false;
+   bool             mapped_above      = false;
    thread.run([&] {
       T chain;
       chain.produce_block();
@@ -668,19 +678,22 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
       chain.set_wasm_params(params);
       chain.produce_block();
 
-      auto push = [&](name action, fc::time_point deadline = fc::time_point::maximum()) {
+      auto make_trx = [&](name action, uint8_t max_cpu_usage_ms = 0) {
          signed_transaction trx;
          trx.actions.push_back({{{"exits"_n,config::active_name}}, "exits"_n, action, {}});
          chain.set_transaction_headers(trx);
+         trx.max_cpu_usage_ms = max_cpu_usage_ms;
          trx.sign(chain.get_private_key( "exits"_n, "active" ), chain.get_chain_id());
+         return trx;
+      };
+      auto push = [&](name action) {
+         signed_transaction trx = make_trx(action);
          try {
-            chain.push_transaction(trx, deadline);
+            chain.push_transaction(trx);
          } catch(const eosio_assert_message_exception&) {
             return push_result::assert_failed;
          } catch(const wasm_execution_error&) {
             return push_result::execution_error;
-         } catch(const deadline_exception&) {
-            return push_result::deadline_exceeded;
          }
          return push_result::accepted;
       };
@@ -688,8 +701,15 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
       exit_result   = push("exit"_n);
       trap_result   = push("trap"_n);
       fault_result  = push("fault"_n);
-      // The contract has run several times by now, so the deadline lands while it executes rather than while it loads.
-      spin_result   = push("spin"_n, fc::time_point::now() + spin_deadline);
+      // The contract has run several times by now, so the limit lands while it executes rather than while it loads.
+      // The transaction's own limit runs from when it starts executing, not from before its signature is recovered,
+      // and an unbilled push is what enforces it.
+      {
+         signed_transaction trx   = make_trx("spin"_n, spin_max_cpu_usage_ms);
+         const auto         trace = chain.push_transaction(trx, fc::time_point::now() + spin_block_deadline, 0, true);
+         spin_cpu_exceeded = trace->except && trace->except->code() == tx_cpu_usage_exceeded::code_value;
+         spin_reached_loop = !trace->action_traces.empty() && trace->action_traces.front().console == spin_marker;
+      }
       mapped_above  = thread.maps_above_stack();
    });
 
@@ -700,7 +720,8 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
    BOOST_CHECK(exit_result == push_result::accepted);
    BOOST_CHECK(trap_result == push_result::execution_error);
    BOOST_CHECK(fault_result == push_result::execution_error);
-   BOOST_CHECK(spin_result == push_result::deadline_exceeded);
+   BOOST_CHECK(spin_cpu_exceeded);
+   BOOST_CHECK(spin_reached_loop);
 }
 
 BOOST_FIXTURE_TEST_CASE(max_stack_old, old_wasm_tester) {
