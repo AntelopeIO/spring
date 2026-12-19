@@ -4,6 +4,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <cstddef>
+#include <cstdint>
 
 // Defined in AddressSanitizer builds, where these tests also check that ASan is told about each stack switch.
 #if defined(__SANITIZE_ADDRESS__)
@@ -28,8 +29,9 @@ constexpr std::size_t probe_bytes = 64;
 
 /// What probe() saw on the stack it ran on.
 struct probe_result {
-   const char* frame        = nullptr; ///< An address in the probe's frame.
-   bool        asan_cleared = false;   ///< In ASan builds: whether a no-return call cleared poison in that frame.
+   std::uintptr_t frame         = 0;     ///< An address in the probe's frame, taken while the frame was live.
+   bool           asan_poisoned = false; ///< In ASan builds: whether poisoning that frame took effect.
+   bool           asan_cleared  = false; ///< In ASan builds: whether a no-return call then cleared the poison.
 };
 
 /// Poisons part of its own frame, as the redzones of the frames a siglongjmp jumps over are, then makes the call
@@ -38,12 +40,14 @@ struct probe_result {
 /// requested __asan_handle_no_return") and the poison stays.
 ///
 /// Not instrumented, so `frame_bytes` is on the real stack: ASan's stack-use-after-return detection would otherwise
-/// place it on a heap-allocated fake stack, which no stack cleanup touches.
+/// place it on a heap-allocated fake stack, which no stack cleanup touches. Whether the poisoning took effect is
+/// recorded too: with ASan's `allow_user_poisoning=0` it does nothing, and the cleanup check would pass vacuously.
 [[gnu::noinline, gnu::no_sanitize_address]] probe_result probe() {
    alignas(16) char frame_bytes[probe_bytes];
-   probe_result     result{frame_bytes};
+   probe_result     result{reinterpret_cast<std::uintptr_t>(frame_bytes)};
 #ifdef WASM_STACK_SWITCH_TESTS_ASAN
    __asan_poison_memory_region(frame_bytes, sizeof(frame_bytes));
+   result.asan_poisoned = __asan_region_is_poisoned(frame_bytes, sizeof(frame_bytes)) != nullptr;
    __asan_handle_no_return();
    result.asan_cleared = __asan_region_is_poisoned(frame_bytes, sizeof(frame_bytes)) == nullptr;
    __asan_unpoison_memory_region(frame_bytes, sizeof(frame_bytes));
@@ -52,9 +56,9 @@ struct probe_result {
 }
 
 /// Whether `address` lies in the `size` bytes below `top`.
-bool on_stack(const char* address, const void* top, std::size_t size) {
-   const char* const top_byte = static_cast<const char*>(top);
-   return address < top_byte && address >= top_byte - size;
+bool on_stack(std::uintptr_t address, const void* top, std::size_t size) {
+   const auto top_address = reinterpret_cast<std::uintptr_t>(top);
+   return address < top_address && address >= top_address - size;
 }
 
 } // namespace
@@ -64,8 +68,9 @@ BOOST_AUTO_TEST_SUITE(wasm_stack_switch_tests)
 // The probe on the thread's own stack, where ASan always knows the bounds: a failure below is the stack switch's.
 BOOST_AUTO_TEST_CASE(thread_stack) {
    const probe_result result = probe();
-   BOOST_CHECK(result.frame != nullptr);
+   BOOST_CHECK(result.frame != 0);
 #ifdef WASM_STACK_SWITCH_TESTS_ASAN
+   BOOST_REQUIRE(result.asan_poisoned);
    BOOST_CHECK(result.asan_cleared);
 #endif
 }
@@ -79,6 +84,7 @@ BOOST_AUTO_TEST_CASE(eos_vm_jit_stack_allocator) {
    stack.run([&] { result = probe(); });
    BOOST_CHECK(on_stack(result.frame, stack.top(), mapped_stack_bytes));
 #ifdef WASM_STACK_SWITCH_TESTS_ASAN
+   BOOST_REQUIRE(result.asan_poisoned);
    BOOST_CHECK(result.asan_cleared);
 #endif
 #endif
@@ -94,6 +100,7 @@ BOOST_AUTO_TEST_CASE(eos_vm_oc_execution_stack) {
    stack.run([&] { result = probe(); });
    BOOST_CHECK(on_stack(result.frame, stack.stack_top, stack.stack_size));
 #ifdef WASM_STACK_SWITCH_TESTS_ASAN
+   BOOST_REQUIRE(result.asan_poisoned);
    BOOST_CHECK(result.asan_cleared);
 #endif
 #endif
