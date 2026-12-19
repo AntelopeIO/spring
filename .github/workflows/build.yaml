@@ -6,6 +6,8 @@ on:
       - main
       - "release/*"
   pull_request:
+  schedule:
+    - cron: '0 0 * * 0'
   workflow_dispatch:
     inputs:
       override-cdt:
@@ -26,11 +28,54 @@ permissions:
   packages: read
   contents: read
 
+concurrency:
+  group: ${{github.workflow}}-${{github.event.pull_request.number || github.run_id}}
+  cancel-in-progress: ${{github.event_name == 'pull_request'}}
+
 defaults:
   run:
     shell: bash
 
 jobs:
+  test-set:
+    name: Choose Test Set
+    runs-on: ubuntu-latest
+    outputs:
+      full-suite: ${{steps.choose.outputs.full-suite}}
+      package-platforms: ${{steps.choose.outputs.package-platforms}}
+      tests: ${{steps.choose.outputs.tests}}
+      np-tests: ${{steps.choose.outputs.np-tests}}
+      lr-tests: ${{steps.choose.outputs.lr-tests}}
+      libtester-tests: ${{steps.choose.outputs.libtester-tests}}
+    steps:
+      - name: Choose light or full set
+        id: choose
+        env:
+          FULL_SUITE: ${{github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.base_ref || github.ref_name, 'release/')}}
+        run: |
+          TEST_CONFIGS='[
+            {"name": "ubuntu20",      "base": "ubuntu20", "builddir": "ubuntu20"},
+            {"name": "ubuntu22",      "base": "ubuntu22", "builddir": "ubuntu22"},
+            {"name": "asserton",      "base": "asserton", "builddir": "asserton"},
+            {"name": "ubsan",         "base": "ubsan",    "builddir": "ubsan"},
+            {"name": "asan",          "base": "asan",     "builddir": "asan"},
+            {"name": "ubuntu20repro", "base": "ubuntu20", "builddir": "reproducible"},
+            {"name": "ubuntu22repro", "base": "ubuntu22", "builddir": "reproducible"}
+          ]'
+          if [[ "$FULL_SUITE" == true ]]; then
+            FILTER='.'
+            echo 'package-platforms=["ubuntu20", "ubuntu22", "reproducible"]' >> $GITHUB_OUTPUT
+            echo 'libtester-tests=["build-tree", "make-dev-install", "deb-install"]' >> $GITHUB_OUTPUT
+          else
+            FILTER='select(.name == "ubuntu22")'
+            echo 'package-platforms=["ubuntu22"]' >> $GITHUB_OUTPUT
+            echo 'libtester-tests=["build-tree", "deb-install"]' >> $GITHUB_OUTPUT
+          fi
+          echo "full-suite=$FULL_SUITE" >> $GITHUB_OUTPUT
+          echo "tests=$(jq -c "map($FILTER)" <<< "$TEST_CONFIGS")" >> $GITHUB_OUTPUT
+          echo "np-tests=$(jq -c "map(select(.name != \"asan\") | $FILTER)" <<< "$TEST_CONFIGS")" >> $GITHUB_OUTPUT
+          echo "lr-tests=$(jq -c 'map(select(.name != "asan"))' <<< "$TEST_CONFIGS")" >> $GITHUB_OUTPUT
+
   platform-cache:
     name: Platform Cache
     uses: AntelopeIO/platform-cache-workflow/.github/workflows/platformcache.yaml@v1
@@ -46,10 +91,10 @@ jobs:
   build-base:
     name: Run Build Workflow
     uses: ./.github/workflows/build_base.yaml
-    needs: [platform-cache]
+    needs: [test-set, platform-cache]
     with:
       platforms: ${{needs.platform-cache.outputs.platforms}}
-      platform-list: ${{needs.platform-cache.outputs.platform-list}}
+      platform-list: ${{needs.test-set.outputs.full-suite == 'true' && needs.platform-cache.outputs.platform-list || '["ubuntu22"]'}}
 
   v:
     name: Discover Versions
@@ -81,11 +126,11 @@ jobs:
 
   package:
     name: Build deb packages
-    needs: [platform-cache, build-base]
+    needs: [test-set, platform-cache, build-base]
     strategy:
       fail-fast: false
       matrix:
-        platform: [ubuntu20, ubuntu22, reproducible]
+        platform: ${{fromJSON(needs.test-set.outputs.package-platforms)}}
     runs-on: ubuntu-latest
     container: ${{fromJSON(needs.platform-cache.outputs.platforms)[matrix.platform].image}}
     steps:
@@ -128,18 +173,11 @@ jobs:
 
   tests:
     name: Tests (${{matrix.cfg.name}})
-    needs: [platform-cache, build-base]
+    needs: [test-set, platform-cache, build-base]
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - cfg: {name: 'ubuntu20',      base: 'ubuntu20', builddir: 'ubuntu20'}
-          - cfg: {name: 'ubuntu22',      base: 'ubuntu22', builddir: 'ubuntu22'}
-          - cfg: {name: 'asserton',      base: 'asserton', builddir: 'asserton'}
-          - cfg: {name: 'ubsan',         base: 'ubsan',    builddir: 'ubsan'}
-          - cfg: {name: 'asan',          base: 'asan',     builddir: 'asan'}
-          - cfg: {name: 'ubuntu20repro', base: 'ubuntu20', builddir: 'reproducible'}
-          - cfg: {name: 'ubuntu22repro', base: 'ubuntu22', builddir: 'reproducible'}
+        cfg: ${{fromJSON(needs.test-set.outputs.tests)}}
     runs-on: ["self-hosted", "enf-x86-hightier"]
     container:
       image: ${{fromJSON(needs.platform-cache.outputs.platforms)[matrix.cfg.base].image}}
@@ -174,17 +212,11 @@ jobs:
 
   np-tests:
     name: NP Tests (${{matrix.cfg.name}})
-    needs: [platform-cache, build-base]
+    needs: [test-set, platform-cache, build-base]
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - cfg: {name: 'ubuntu20',      base: 'ubuntu20', builddir: 'ubuntu20'}
-          - cfg: {name: 'ubuntu22',      base: 'ubuntu22', builddir: 'ubuntu22'}
-          - cfg: {name: 'asserton',      base: 'asserton', builddir: 'asserton'}
-          - cfg: {name: 'ubsan',         base: 'ubsan',    builddir: 'ubsan'}
-          - cfg: {name: 'ubuntu20repro', base: 'ubuntu20', builddir: 'reproducible'}
-          - cfg: {name: 'ubuntu22repro', base: 'ubuntu22', builddir: 'reproducible'}
+        cfg: ${{fromJSON(needs.test-set.outputs.np-tests)}}
     runs-on: ["self-hosted", "enf-x86-midtier"]
     steps:
       - uses: actions/checkout@v4
@@ -215,17 +247,12 @@ jobs:
 
   lr-tests:
     name: LR Tests (${{matrix.cfg.name}})
-    needs: [platform-cache, build-base]
+    needs: [test-set, platform-cache, build-base]
+    if: needs.test-set.outputs.full-suite == 'true'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - cfg: {name: 'ubuntu20',      base: 'ubuntu20', builddir: 'ubuntu20'}
-          - cfg: {name: 'ubuntu22',      base: 'ubuntu22', builddir: 'ubuntu22'}
-          - cfg: {name: 'asserton',      base: 'asserton', builddir: 'asserton'}
-          - cfg: {name: 'ubsan',         base: 'ubsan',    builddir: 'ubsan'}
-          - cfg: {name: 'ubuntu20repro', base: 'ubuntu20', builddir: 'reproducible'}
-          - cfg: {name: 'ubuntu22repro', base: 'ubuntu22', builddir: 'reproducible'}
+        cfg: ${{fromJSON(needs.test-set.outputs.lr-tests)}}
     runs-on: ["self-hosted", "enf-x86-lowtier"]
     steps:
       - uses: actions/checkout@v4
@@ -256,12 +283,12 @@ jobs:
 
   libtester-tests:
     name: libtester tests
-    needs: [platform-cache, build-base, v, package]
+    needs: [test-set, platform-cache, build-base, v, package]
     strategy:
       fail-fast: false
       matrix:
         platform: [ubuntu22]
-        test: [build-tree, make-dev-install, deb-install]
+        test: ${{fromJSON(needs.test-set.outputs.libtester-tests)}}
     runs-on:  ["self-hosted", "enf-x86-midtier"]
     container: ${{ matrix.test != 'deb-install' && fromJSON(needs.platform-cache.outputs.platforms)[matrix.platform].image || 'ubuntu:jammy' }}
     env:
