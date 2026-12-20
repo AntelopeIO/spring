@@ -205,8 +205,8 @@ block_state_ptr block_state::create_transition_block(
 
    result_ptr->action_mroot = action_mroot_savanna.has_value() ? *action_mroot_savanna : digest_type();
    // action_mroot_savanna can be empty in IRREVERSIBLE mode. Do not create valid structure
-   // if action_mroot is empty.
-   if( !result_ptr->action_mroot.empty() ) {
+   // if action_mroot_savanna is not set.
+   if( action_mroot_savanna.has_value() ) {
      result_ptr->valid = prev.new_valid(*result_ptr, result_ptr->action_mroot, result_ptr->strong_digest);
    }
 
