@@ -60,6 +60,9 @@ struct abstract_conn {
    virtual std::string verify_max_bytes_in_flight(size_t extra_bytes) = 0;
    virtual std::string verify_max_requests_in_flight() = 0;
    virtual void send_busy_response(std::string&& what) = 0;
+
+   /// Log the exception being handled and send it as a 500 response, after which the connection closes. Call only
+   /// from a catch block, as the caller's last use of the connection.
    virtual void handle_exception() = 0;
 
    virtual void send_response(std::string&& json_body, unsigned int code) = 0;
