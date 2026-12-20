@@ -4,6 +4,8 @@
 #include <eosio/chain/trace.hpp>
 #include <eosio/chain/exceptions.hpp>
 
+#include <fc/utility.hpp>
+
 #include <boost/multi_index_container.hpp>
 #include <boost/multi_index/hashed_index.hpp>
 #include <boost/multi_index/member.hpp>
@@ -53,7 +55,7 @@ private:
 
    unapplied_trx_queue_type queue;
    uint64_t max_transaction_queue_size = 1024*1024*1024; // enforced for incoming
-   uint64_t size_in_bytes = 0;
+   uint64_t queued_bytes = 0;
    size_t incoming_count = 0;
 
 public:
@@ -70,10 +72,17 @@ public:
 
    void clear() {
       queue.clear();
+      queued_bytes = 0;
+      incoming_count = 0;
    }
 
    size_t incoming_size()const {
       return incoming_count;
+   }
+
+   /// bytes of all queued transactions (incoming, forked and aborted), as counted against max transaction queue size
+   uint64_t size_in_bytes()const {
+      return queued_bytes;
    }
 
    transaction_metadata_ptr get_trx( const transaction_id_type& id ) const {
@@ -126,24 +135,37 @@ public:
       }
    }
 
+   /// forked trxs are not limited by max transaction queue size, their bytes count toward it
    void add_forked( const transaction_metadata_ptr& trx ) {
       auto insert_itr = queue.insert( { trx, trx_enum_type::forked } );
-      if( insert_itr.second ) added( insert_itr.first );
+      if( insert_itr.second ) added( insert_itr.first, calc_size( trx ) );
    }
 
+   /// aborted trxs are not limited by max transaction queue size, their bytes count toward it
    void add_aborted( deque<transaction_metadata_ptr> aborted_trxs ) {
       for( auto& trx : aborted_trxs ) {
+         const uint64_t size = calc_size( trx );
          auto insert_itr = queue.insert( { std::move( trx ), trx_enum_type::aborted } );
-         if( insert_itr.second ) added( insert_itr.first );
+         if( insert_itr.second ) added( insert_itr.first, size );
       }
    }
 
+   /// A different trx meta for an already queued id is answered with tx_duplicate through next.
+   /// @throws tx_resource_exhaustion if trx would take the queue past max transaction queue size;
+   ///         the queue is left unchanged and next is not kept
    void add_incoming( const transaction_metadata_ptr& trx, bool api_trx, bool return_failure_trace, next_func_t next ) {
-      auto itr = queue.get<by_trx_id>().find( trx->id() );
-      if( itr == queue.get<by_trx_id>().end() ) {
+      auto& idx = queue.get<by_trx_id>();
+      auto itr = idx.find( trx->id() );
+      if( itr == idx.end() ) {
+         using fc::size_literals::operator""_MiB;
+         const uint64_t size = calc_size( trx );
+         EOS_ASSERT( fits( size ), tx_resource_exhaustion,
+                     "Transaction ${id}, size ${s} bytes would exceed configured "
+                     "incoming-transaction-queue-size-mb ${qs}, current queue size ${cs} bytes",
+                     ("id", trx->id())("s", size)("qs", max_transaction_queue_size/1_MiB)("cs", queued_bytes) );
          auto insert_itr = queue.insert(
                { trx, api_trx ? trx_enum_type::incoming_api : trx_enum_type::incoming_p2p, return_failure_trace, std::move( next ) } );
-         if( insert_itr.second ) added( insert_itr.first );
+         if( insert_itr.second ) added( insert_itr.first, size );
       } else {
          if( itr->trx_meta == trx ) return; // same trx meta pointer
          if( next ) {
@@ -178,18 +200,18 @@ public:
    }
 
 private:
+   /// true if size more bytes stay within max transaction queue size; forked and aborted trxs are queued without this
+   /// check, so queued_bytes alone can already be past it
+   bool fits( uint64_t size ) const {
+      return queued_bytes <= max_transaction_queue_size && size <= max_transaction_queue_size - queued_bytes;
+   }
+
    template<typename Itr>
-   void added( Itr itr ) {
-      auto size = calc_size( itr->trx_meta );
+   void added( Itr itr, uint64_t size ) {
       if( itr->trx_type == trx_enum_type::incoming_p2p || itr->trx_type == trx_enum_type::incoming_api ) {
          ++incoming_count;
-         EOS_ASSERT( size_in_bytes + size < max_transaction_queue_size, tx_resource_exhaustion,
-                     "Transaction ${id}, size ${s} bytes would exceed configured "
-                     "incoming-transaction-queue-size-mb ${qs}, current queue size ${cs} bytes",
-                     ("id", itr->trx_meta->id())("s", size)("qs", max_transaction_queue_size/(1024*1024))
-                     ("cs", size_in_bytes) );
       }
-      size_in_bytes += size;
+      queued_bytes += size;
    }
 
    template<typename Itr>
@@ -197,7 +219,7 @@ private:
       if( itr->trx_type == trx_enum_type::incoming_p2p || itr->trx_type == trx_enum_type::incoming_api ) {
          --incoming_count;
       }
-      size_in_bytes -= calc_size( itr->trx_meta );
+      queued_bytes -= calc_size( itr->trx_meta );
    }
 
    static uint64_t calc_size( const transaction_metadata_ptr& trx ) {
