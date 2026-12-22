@@ -446,12 +446,13 @@ public:
 
 
       if(is_send_exception_response_) {
+         is_send_exception_response_ = false; // at most one exception response per session
          set_content_type_header(http_content_type::json);
          res_->keep_alive(false);
          res_->set(http::field::server, BOOST_BEAST_VERSION_STRING);
 
+         // keep_alive is false, so the write completion closes the connection once the response is written
          send_response(std::move(err_str), static_cast<unsigned int>(http::status::internal_server_error));
-         do_eof();
       }
    }
 
