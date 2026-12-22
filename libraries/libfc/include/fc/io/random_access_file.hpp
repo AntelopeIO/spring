@@ -23,8 +23,8 @@ Construction of a random_access_file always creates the file if set to read_writ
 
 With a single random_access_file instance, calling unpack_from() and pack_to() from multiple threads simultaneously is allowed. Upon return
  of pack_to() contents will have been flushed.
-pack_to_end() writes the bytes as if O_APPEND. Since buffers may be flushed multiple times during the function (not just at return),
- it's not advised to use this simultaneously from multiple threads.
+pack_to_end() writes the bytes at the end of the file. On Linux each flush writes at the file's current size, so appends
+ (pack_to_end() and append_ds()) must not be made from multiple threads simultaneously.
 
 read_ds() and write_ds() may be called from multiple threads simultaneously. These return datastream impls that can be used with
  fc's pack/unpack. Multiple read_datastream and write_datastream created from the same random_access_file can be used simultaneously from different
@@ -126,9 +126,9 @@ struct random_access_file_context {
          do {
             if(offs == append_t) {
 #ifdef __linux__
-               wrote = pwritev2(fd, iov, i, 0, RWF_APPEND);   //linux *not* opened with O_APPEND, appending requires special flag
-               if(wrote == -1 && errno == EOPNOTSUPP)         //fallback for kernels before 4.16
-                  wrote = pwritev(fd, iov, i, size());
+               //linux *not* opened with O_APPEND, so write at the current size. pwritev2's RWF_APPEND is not used: some
+               // filesystems (overlayfs on some kernels) ignore it and write at offset 0, over the start of the file.
+               wrote = pwritev(fd, iov, i, size());
 #else
                wrote = writev(fd, iov, i);                    //opened with O_APPEND, just write
 #endif
