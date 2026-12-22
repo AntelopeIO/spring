@@ -784,10 +784,6 @@ namespace eosio {
       size_t get_block_sync_bytes_sent() const { return block_sync_total_bytes_sent.load(); }
       bool get_block_sync_throttling() const { return block_sync_throttling.load(); }
       boost::asio::ip::port_type get_remote_endpoint_port() const { return remote_endpoint_port.load(); }
-      void set_heartbeat_timeout(std::chrono::milliseconds msec) {
-         hb_timeout = msec;
-      }
-
       uint64_t get_peer_ping_time_ns() const { return peer_ping_time_ns; }
 
    private:
@@ -921,7 +917,8 @@ namespace eosio {
       /** @} */
       // timestamp for the lastest message
       std::chrono::steady_clock::time_point       latest_msg_time{std::chrono::steady_clock::time_point::min()};
-      std::chrono::milliseconds                   hb_timeout{std::chrono::milliseconds{def_keepalive_interval}};
+      /// Both connection constructors take the configured timeout before any asynchronous session work starts.
+      const std::chrono::milliseconds             hb_timeout{my_impl->connections.get_heartbeat_timeout()};
       std::chrono::steady_clock::time_point       latest_blk_time{std::chrono::steady_clock::time_point::min()};
 
       bool connected() const;
@@ -1576,6 +1573,10 @@ namespace eosio {
       if (closed())
          return;
       boost::asio::post(strand, [c = shared_from_this()]() {
+         // the connection can close after the check above; a handshake counted now would make the next session's
+         // first handshake generation 2
+         if (c->closed())
+            return;
          fc::unique_lock g_conn( c->conn_mtx );
          if( c->populate_handshake( c->last_handshake_sent ) ) {
             static_assert( std::is_same_v<decltype( c->sent_handshake_count ), int16_t>, "INT16_MAX based on int16_t" );
@@ -3465,6 +3466,13 @@ namespace eosio {
          enqueue( go_away_message{ go_away_reason::fatal_other } );
          return;
       }
+      if( msg.generation != 1 && state() != connection_state::connected ) {
+         // benign_other so the peer redials; a peer that lost its first handshake to a close sends generation 2
+         peer_wlog( p2p_conn_log, this, "first handshake has generation ${g}, expected 1", ("g", msg.generation) );
+         no_retry = go_away_reason::benign_other;
+         enqueue( go_away_message{ go_away_reason::benign_other } );
+         return;
+      }
       peer_dlog( p2p_msg_log, this, "received handshake gen ${g}, froot ${fr}, fhead ${fh}",
                  ("g", msg.generation)("fr", msg.fork_db_root_num)("fh", msg.fork_db_head_num) );
 
@@ -3497,8 +3505,9 @@ namespace eosio {
             // from, but it would be different from the address it is listening. The only way to make sure is when the
             // first handshake message is received with the p2p_address information in the message. Thus the connection
             // limit checking has to be here when auto bp peering is enabled.
-            fc_dlog(p2p_conn_log, "max_client_count ${m} exceeded", ("m", my_impl->connections.get_max_client_count()));
-            my_impl->connections.disconnect(peer_address());
+            fc_dlog(p2p_conn_log, "max_client_count ${m} exceeded, closing", ("m", my_impl->connections.get_max_client_count()));
+            no_retry = go_away_reason::benign_other;
+            enqueue( go_away_message( go_away_reason::benign_other ) );
             return;
          }
 
@@ -3577,11 +3586,17 @@ namespace eosio {
                   peer_wlog( p2p_conn_log, this, "Peer chain is forked, sending: forked go away" );
                   no_retry = go_away_reason::forked;
                   enqueue( go_away_message( go_away_reason::forked ) );
+                  return;
                }
             } catch( ... ) {
                peer_wlog( p2p_blk_log, this, "caught an exception getting block id for ${pl}", ("pl", peer_fork_db_root_num) );
             }
          }
+
+         // An earlier session's benign_other only governs redialing. Clear it now that this session is accepted; left
+         // set, should_sync_from() would keep this peer out of sync after one span.
+         if( no_retry == go_away_reason::benign_other )
+            no_retry = go_away_reason::no_reason;
 
          // we don't support the 2.1 packed_transaction & signed_block, so tell 2.1 clients we are 2.0
          if( protocol_version >= proto_version_t::pruned_types && protocol_version < proto_version_t::leap_initial ) {
@@ -5033,7 +5048,6 @@ namespace eosio {
          resolver->async_resolve(host, port, boost::asio::bind_executor(c->strand,
             [resolver, c, host, port]
             ( const boost::system::error_code& err, const tcp::resolver::results_type& results ) {
-               c->set_heartbeat_timeout( my_impl->connections.get_heartbeat_timeout() );
                if( !err ) {
                   c->connect( results );
                } else {
