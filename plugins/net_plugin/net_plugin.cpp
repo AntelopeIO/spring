@@ -1571,6 +1571,10 @@ namespace eosio {
       if (closed())
          return;
       boost::asio::post(strand, [c = shared_from_this()]() {
+         // the connection can close after the check above; a handshake counted now would make the next session's
+         // first handshake generation 2
+         if (c->closed())
+            return;
          fc::unique_lock g_conn( c->conn_mtx );
          if( c->populate_handshake( c->last_handshake_sent ) ) {
             static_assert( std::is_same_v<decltype( c->sent_handshake_count ), int16_t>, "INT16_MAX based on int16_t" );
@@ -3457,9 +3461,10 @@ namespace eosio {
          return;
       }
       if( msg.generation != 1 && state() != connection_state::connected ) {
+         // benign_other so the peer redials; a peer that lost its first handshake to a close sends generation 2
          peer_wlog( p2p_conn_log, this, "first handshake has generation ${g}, expected 1", ("g", msg.generation) );
-         no_retry = go_away_reason::fatal_other;
-         enqueue( go_away_message{ go_away_reason::fatal_other } );
+         no_retry = go_away_reason::benign_other;
+         enqueue( go_away_message{ go_away_reason::benign_other } );
          return;
       }
       peer_dlog( p2p_msg_log, this, "received handshake gen ${g}, froot ${fr}, fhead ${fh}",
