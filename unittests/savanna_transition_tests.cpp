@@ -1,4 +1,5 @@
 #include "savanna_cluster.hpp"
+#include <test_contracts.hpp>
 
 using namespace eosio::chain;
 using namespace eosio::testing;
@@ -354,5 +355,64 @@ BOOST_FIXTURE_TEST_CASE(restart_from_snapshot_at_beginning_of_transition_with_lo
    BOOST_REQUIRE_EQUAL(A.head().block_num(), A.lib_num() + num_chains_to_final); // check that lib is 2 behind head
 } FC_LOG_AND_RETHROW()
 
+
+// ---------------------------------------------------------------------------------------------------
+// Verify that a node can replay its blocks log across the Savanna transition when the transition
+// blocks have no action receipts.
+//
+// `block_state::create_transition_block` used to create the `valid` structure only when the action
+// merkle root was non-zero, so a transition block with no action receipts was left without one, and
+// `new_valid` for the next block read an empty `std::optional`. Here `onblock` is rejected by the
+// system contract, which leaves the blocks after the genesis block empty.
+// ---------------------------------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(replay_transition_with_no_action_receipts) try {
+   legacy_tester t;
+   finalizer_keys fin_keys(t, 1u, 1u);
+
+   // set the finalizer policy, and in the same block deploy a contract on eosio that rejects
+   // `onblock`, so that every block after the genesis block has no action receipts.
+   // ---------------------------------------------------------------------------------------
+   fin_keys.set_node_finalizers(0u, 1u);
+   fin_keys.set_finalizer_policy(0u);
+   t.set_code(config::system_account_name, test_contracts::reject_all_wasm());
+
+   // transition to Savanna, keeping the genesis block and the transition blocks that follow it
+   // -----------------------------------------------------------------------------------------
+   std::vector<signed_block_ptr> transition_blocks;
+   fin_keys.transition_to_savanna([&](const signed_block_ptr& b) {
+      if (!b->is_proper_svnn_block())
+         transition_blocks.push_back(b);
+   });
+
+   // check that the transition blocks after the genesis block have no action receipts
+   // ---------------------------------------------------------------------------------
+   BOOST_REQUIRE_GT(transition_blocks.size(), 1u);
+   for (size_t i = 1; i < transition_blocks.size(); ++i)
+      BOOST_REQUIRE(transition_blocks[i]->action_mroot.empty());
+
+   // make sure the whole transition is in the blocks log
+   // ---------------------------------------------------
+   t.produce_blocks(3);
+   const auto lib_num = t.last_irreversible_block_num();
+   const auto lib_id  = t.last_irreversible_block_id();
+   BOOST_REQUIRE_GT(lib_num, transition_blocks.back()->block_num());
+
+   // remove the state and the reversible blocks, then restart to replay the blocks log
+   // ---------------------------------------------------------------------------------
+   t.close();
+   const auto cfg = t.get_config();
+   std::filesystem::remove_all(cfg.state_dir);
+   std::filesystem::create_directories(cfg.state_dir);
+   std::filesystem::remove_all(cfg.blocks_dir / config::reversible_blocks_dir_name);
+   auto genesis = block_log::extract_genesis_state(cfg.blocks_dir);
+   BOOST_REQUIRE(genesis);
+   t.open(*genesis, call_startup_t::yes);
+
+   // the replay, which checks the finality_mroot of every proper Savanna block, reaches the
+   // last irreversible block from before the restart
+   // ---------------------------------------------------------------------------------------
+   BOOST_REQUIRE_EQUAL(t.head().block_num(), lib_num);
+   BOOST_REQUIRE_EQUAL(t.head().id(), lib_id);
+} FC_LOG_AND_RETHROW()
 
 BOOST_AUTO_TEST_SUITE_END()
